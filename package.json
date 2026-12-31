@@ -33,7 +33,7 @@
     "url": "https://github.com/tim2zg/ioBroker.fronius-wattpilot"
   },
   "dependencies": {
-    "@iobroker/adapter-core": "^3.4.1",
+    "@iobroker/adapter-core": "^3.5.0",
     "bcryptjs": "^3.0.3",
     "ws": "^8.23.4"
   },
