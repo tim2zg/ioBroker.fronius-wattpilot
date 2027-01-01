@@ -136,6 +136,9 @@ The adapter connects to the Wattpilot's WebSocket interface and converts incomin
 -->
 ### **WORK IN PROGRESS**
 - (Miro1310 / tim2zg) Fix authentication with wallbox (PBKDF2 by default, automatic retry with fallback method, support fullStatus/deltaStatus messages)
+- Handle `updateSmip` (#162) and `ocppLog` (#132) WebSocket messages without warnings
+- Fix stale/dropped states (#154) by removing throttling from discrete status fields, adding leading+trailing rate limiting for high-frequency telemetry, and ensuring static state objects exist with writable subscriptions
+- Fix `set_state` handler signature when invoked via `onStateChange`
 
 ### 4.8.0 (2025-11-29)
 - Integrated working bcrypt algorithm

@@ -19,8 +19,10 @@ const MESSAGE_TYPE = {
     SET_VALUE: 'setValue',
     SECURED_MSG: 'securedMsg',
     CLEAR_SMIPS: 'clearSmips',
+    UPDATE_SMIP: 'updateSmip',
     CLEAR_INVERTERS: 'clearInverters',
     UPDATE_INVERTER: 'updateInverter',
+    OCPP_LOG: 'ocppLog',
 };
 
 const DEFAULT_HOST_IP = 'ws://IP-Address des WattPilots/ws';
@@ -212,6 +214,8 @@ class FroniusWattpilot extends utils.Adapter {
         this.hashedPassword = null;
         this.lastMessageTime = Date.now();
         this.rateLimitTimeouts = {}; // Stores last update timestamp for rate-limited states
+        this.rateLimitTimers = {}; // Stores trailing-edge timers for rate-limited states
+        this.pendingRateLimitedUpdates = {}; // Stores latest throttled payloads per API key
         this.connectionUptimeMonitor = null;
         this.createdStatesRegistry = new Set(); // Tracks API keys for which states have been created
         this.customParamsToParse = []; // Parsed from config.addParam
@@ -244,15 +248,14 @@ class FroniusWattpilot extends utils.Adapter {
                 write: true,
                 valueMap: ACCESS_STATE_MAP_API_TO_VAL,
             },
-            cbl: { id: 'cableType', type: 'number', rateLimit: true },
+            cbl: { id: 'cableType', type: 'number' },
             fhz: { id: 'frequency', type: 'number', rateLimit: true },
-            pha: { id: 'phases', type: 'string', rateLimit: true }, // Value is an array, store as JSON string
+            pha: { id: 'phases', type: 'string' }, // Value is an array, store as JSON string
             wh: { id: 'energyCounterSinceStart', type: 'number', rateLimit: true },
             err: {
                 id: 'errorState',
                 type: 'string',
                 valueMap: ERROR_STATE_MAP,
-                rateLimit: true,
             },
             ust: {
                 id: 'cableLock',
@@ -275,7 +278,6 @@ class FroniusWattpilot extends utils.Adapter {
             upd: {
                 id: 'updateAvailable',
                 type: 'boolean',
-                rateLimit: true,
                 valueMap: { 0: false, 1: true },
             },
             modelStatus: { id: 'modelStatus', type: 'string' },
@@ -549,10 +551,10 @@ class FroniusWattpilot extends utils.Adapter {
                 }
                 break;
             case MESSAGE_TYPE.CLEAR_SMIPS:
-                break;
+            case MESSAGE_TYPE.UPDATE_SMIP:
             case MESSAGE_TYPE.CLEAR_INVERTERS:
-                break;
             case MESSAGE_TYPE.UPDATE_INVERTER:
+            case MESSAGE_TYPE.OCPP_LOG:
                 break; // Not used in this adapter
             default:
                 // Assume it's a status update if it has a 'status' property
@@ -658,10 +660,6 @@ class FroniusWattpilot extends utils.Adapter {
     }
 
     async _setSimpleState(apiKey, apiValue, definition) {
-        if (definition.rateLimit && this._isRateLimited(apiKey)) {
-            return;
-        }
-
         const stateId = definition.id;
         const targetType = definition.type;
         let valueToSet = apiValue;
@@ -674,19 +672,45 @@ class FroniusWattpilot extends utils.Adapter {
             valueToSet = JSON.stringify(apiValue);
         }
 
+        if (!this.createdStatesRegistry.has(apiKey)) {
+            await this._ensureObjectExists(stateId, 'value', targetType, true, Boolean(definition.write));
+            if (definition.write) {
+                this.subscribeStates(stateId);
+            }
+            this.createdStatesRegistry.add(apiKey);
+        }
+
+        if (definition.rateLimit) {
+            const delayMs = this._getRateLimitDelayMs(apiKey);
+            if (delayMs > 0) {
+                this.pendingRateLimitedUpdates[apiKey] = { val: valueToSet, ack: true };
+                this._scheduleRateLimitedFlush(apiKey, payload => this.setStateAsync(stateId, payload), delayMs);
+                return;
+            }
+        }
+
         await this.setStateAsync(stateId, { val: valueToSet, ack: true });
     }
 
     async _handleNrgData(nrgArray, definition) {
-        if (definition.rateLimit && this._isRateLimited('nrg')) {
-            return;
-        }
-
         if (!Array.isArray(nrgArray) || nrgArray.length < 12) {
             this.log.warn(`Invalid 'nrg' array received: ${JSON.stringify(nrgArray)}`);
             return;
         }
 
+        if (definition && definition.rateLimit) {
+            const delayMs = this._getRateLimitDelayMs('nrg');
+            if (delayMs > 0) {
+                this.pendingRateLimitedUpdates.nrg = nrgArray;
+                this._scheduleRateLimitedFlush('nrg', payload => this._writeNrgData(payload), delayMs);
+                return;
+            }
+        }
+
+        await this._writeNrgData(nrgArray);
+    }
+
+    async _writeNrgData(nrgArray) {
         const nrgStateMap = [
             'voltage1',
             'voltage2',
@@ -704,6 +728,11 @@ class FroniusWattpilot extends utils.Adapter {
 
         for (let i = 0; i < 12; i++) {
             const stateId = nrgStateMap[i];
+            const registryKey = `nrg_${stateId}`;
+            if (!this.createdStatesRegistry.has(registryKey)) {
+                await this._ensureObjectExists(stateId, 'value', 'number', true, false);
+                this.createdStatesRegistry.add(registryKey);
+            }
             let value = nrgArray[i];
             // Wattpilot sends power in W, convert to kW for consistency with standard units
             if (stateId.startsWith('power')) {
@@ -754,16 +783,45 @@ class FroniusWattpilot extends utils.Adapter {
         await this.setStateAsync(apiKey, { val: value, ack: true });
     }
 
-    _isRateLimited(apiKey) {
+    _getRateLimitDelayMs(apiKey) {
         const now = Date.now();
         const minIntervalMs = (this.config.freq || 0) * 1000;
-        const lastUpdate = this.rateLimitTimeouts[apiKey] || 0;
+        const lastUpdate = this.rateLimitTimeouts[apiKey];
 
-        if (now - lastUpdate < minIntervalMs) {
-            return true;
+        if (lastUpdate === undefined || now - lastUpdate >= minIntervalMs) {
+            this.rateLimitTimeouts[apiKey] = now;
+            if (this.rateLimitTimers[apiKey]) {
+                this.clearTimeout(this.rateLimitTimers[apiKey]);
+                delete this.rateLimitTimers[apiKey];
+            }
+            delete this.pendingRateLimitedUpdates[apiKey];
+            return 0;
         }
-        this.rateLimitTimeouts[apiKey] = now;
-        return false;
+
+        return minIntervalMs - (now - lastUpdate);
+    }
+
+    _scheduleRateLimitedFlush(apiKey, flushFn, delayMs) {
+        if (this.rateLimitTimers[apiKey]) {
+            return;
+        }
+
+        this.rateLimitTimers[apiKey] = this.setTimeout(() => {
+            delete this.rateLimitTimers[apiKey];
+            if (!Object.prototype.hasOwnProperty.call(this.pendingRateLimitedUpdates, apiKey)) {
+                return;
+            }
+            const latestPayload = this.pendingRateLimitedUpdates[apiKey];
+            delete this.pendingRateLimitedUpdates[apiKey];
+            this.rateLimitTimeouts[apiKey] = Date.now();
+            Promise.resolve(flushFn(latestPayload)).catch(err => {
+                this.log.error(`Error flushing rate-limited update for ${apiKey}: ${err.message}`);
+            });
+        }, delayMs);
+    }
+
+    _isRateLimited(apiKey) {
+        return this._getRateLimitDelayMs(apiKey) > 0;
     }
 
     async _ensureObjectExists(id, role, type, read = true, write = false) {
@@ -816,6 +874,11 @@ class FroniusWattpilot extends utils.Adapter {
                 this.clearInterval(this.connectionUptimeMonitor);
                 this.connectionUptimeMonitor = null;
             }
+            for (const timer of Object.values(this.rateLimitTimers)) {
+                this.clearTimeout(timer);
+            }
+            this.rateLimitTimers = {};
+            this.pendingRateLimitedUpdates = {};
             if (this.ws) {
                 this.ws.removeAllListeners();
                 this.ws.close();
@@ -940,13 +1003,14 @@ class FroniusWattpilot extends utils.Adapter {
         this._sendSecureCommand(stateName, state.val);
     }
 
-    _handleSetGenericStateCommand(state) {
+    _handleSetGenericStateCommand(id, state) {
+        const stateObj = state !== undefined ? state : id;
         // Expected format for set_state: "apiKey;value"
-        if (typeof state.val !== 'string' || !state.val.includes(';')) {
-            this.log.error(`Invalid value for set_state: "${state.val}". Expected format "key;value".`);
+        if (!stateObj || typeof stateObj.val !== 'string' || !stateObj.val.includes(';')) {
+            this.log.error(`Invalid value for set_state: "${stateObj?.val}". Expected format "key;value".`);
             return;
         }
-        const [key, valueStr] = state.val.split(';', 2);
+        const [key, valueStr] = stateObj.val.split(';', 2);
         let value;
         if (valueStr.toLowerCase() === 'true') {
             value = true;

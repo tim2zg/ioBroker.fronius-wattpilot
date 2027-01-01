@@ -67,6 +67,7 @@ MockWebSocketInstance.OPEN = WebSocket.OPEN;
 MockWebSocketInstance.CLOSED = WebSocket.CLOSED;
 MockWebSocketInstance.CONNECTING = WebSocket.CONNECTING;
 MockWebSocketInstance.CLOSING = WebSocket.CLOSING;
+MockWebSocketInstance['@noCallThru'] = true;
 
 const mockAdapterCore = {
     Adapter: MockAdapter,
@@ -347,6 +348,7 @@ describe('Fronius Wattpilot Adapter - Comprehensive Tests', () => {
 
             // Test retry timer firing
             expect(adapter.setTimeout).to.have.been.calledOnce;
+            adapter.onUnload(() => {});
         });
 
         it('should catch unhandled async errors in _handleWebSocketMessage dispatch', async () => {
@@ -425,12 +427,14 @@ describe('Fronius Wattpilot Adapter - Comprehensive Tests', () => {
             expect(adapter._parseStatusMessage).to.have.been.calledWith({ amp: 16 });
         });
 
-        it('should handle ignore messages like CLEAR_SMIPS, CLEAR_INVERTERS, UPDATE_INVERTER without warning', async () => {
+        it('should handle ignore messages like CLEAR_SMIPS, UPDATE_SMIP, CLEAR_INVERTERS, UPDATE_INVERTER, OCPP_LOG without warning', async () => {
             const adapter = createTestAdapter();
 
             await adapter._handleWebSocketMessage({ type: 'clearSmips' });
+            await adapter._handleWebSocketMessage({ type: 'updateSmip' });
             await adapter._handleWebSocketMessage({ type: 'clearInverters' });
             await adapter._handleWebSocketMessage({ type: 'updateInverter' });
+            await adapter._handleWebSocketMessage({ type: 'ocppLog' });
 
             expect(adapter.log.warn).to.not.have.been.called;
         });
@@ -744,23 +748,86 @@ describe('Fronius Wattpilot Adapter - Comprehensive Tests', () => {
             expect(adapter.log.warn).to.have.been.calledWithMatch("Invalid 'nrg' array received");
         });
 
-        it('should throttle updates based on frequency rate limit for rate-limited states', async () => {
+        it('should throttle updates based on frequency rate limit with trailing-edge flush for rate-limited states', async () => {
+            const clock = sinon.useFakeTimers();
             const adapter = createTestAdapter({ freq: 60 });
 
-            // First update should pass
+            // First update should pass immediately (leading edge)
             await adapter._parseStatusMessage({ fhz: 50.0 });
             expect(adapter.setStateAsync).to.have.been.calledWith('frequency', { val: 50.0, ack: true });
 
             adapter.setStateAsync.resetHistory();
 
-            // Immediate second update should be rate-limited and skipped
+            // Immediate subsequent updates should be throttled synchronously
             await adapter._parseStatusMessage({ fhz: 50.1 });
+            await adapter._parseStatusMessage({ fhz: 50.2 });
             expect(adapter.setStateAsync).to.not.have.been.calledWith('frequency');
 
-            // After simulated timeout expiry, update should pass
-            adapter.rateLimitTimeouts.fhz = Date.now() - 61000;
-            await adapter._parseStatusMessage({ fhz: 50.2 });
-            expect(adapter.setStateAsync).to.have.been.calledWith('frequency', { val: 50.2, ack: true });
+            // After freq seconds elapse, latest pending value (50.2) should flush automatically
+            await clock.tickAsync(60000);
+            expect(adapter.setStateAsync).to.have.been.calledOnceWith('frequency', { val: 50.2, ack: true });
+
+            adapter.onUnload(() => {});
+        });
+
+        it('should apply rapid car and alw deltaStatus updates immediately without dropping transitions', async () => {
+            const adapter = createTestAdapter({ freq: 60 });
+
+            await adapter._handleWebSocketMessage({
+                type: 'deltaStatus',
+                status: { car: 4, alw: false },
+            });
+            await adapter._handleWebSocketMessage({
+                type: 'deltaStatus',
+                status: { car: 2, alw: true },
+            });
+
+            expect(adapter.setStateAsync).to.have.been.calledWith('carConnected', { val: 'Complete', ack: true });
+            expect(adapter.setStateAsync).to.have.been.calledWith('allowCharging', { val: false, ack: true });
+            expect(adapter.setStateAsync).to.have.been.calledWith('carConnected', { val: 'Charging', ack: true });
+            expect(adapter.setStateAsync).to.have.been.calledWith('allowCharging', { val: true, ack: true });
+        });
+
+        it('should flush latest nrg array on trailing edge and cancel pending timers on unload', async () => {
+            const clock = sinon.useFakeTimers();
+            const adapter = createTestAdapter({ freq: 30 });
+
+            const nrgActive = [230, 230, 230, 0, 10, 10, 10, 2300, 2300, 2300, 0, 6900];
+            const nrgIdle = [230, 230, 230, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+
+            await adapter._parseStatusMessage({ nrg: nrgActive });
+            expect(adapter.setStateAsync).to.have.been.calledWith('power', { val: 6.9, ack: true });
+
+            adapter.setStateAsync.resetHistory();
+
+            await adapter._parseStatusMessage({ nrg: nrgIdle });
+            expect(adapter.setStateAsync).to.not.have.been.calledWith('power');
+
+            await clock.tickAsync(30000);
+            expect(adapter.setStateAsync).to.have.been.calledWith('power', { val: 0, ack: true });
+
+            // Queue another throttled update and ensure onUnload cancels it
+            adapter.setStateAsync.resetHistory();
+            await adapter._parseStatusMessage({ nrg: nrgActive });
+            expect(adapter.setStateAsync).to.not.have.been.calledWith('power');
+            adapter.onUnload(() => {});
+
+            await clock.tickAsync(30000);
+            expect(adapter.setStateAsync).to.not.have.been.calledWith('power');
+        });
+
+        it('should ensure static state objects exist and subscribe writable static states', async () => {
+            const adapter = createTestAdapter();
+            sinon.spy(adapter, '_ensureObjectExists');
+
+            await adapter._parseStatusMessage({ acs: 0, lmo: 4, car: 2 });
+
+            expect(adapter._ensureObjectExists).to.have.been.calledWith('AccessState', 'value', 'string', true, true);
+            expect(adapter._ensureObjectExists).to.have.been.calledWith('mode', 'value', 'string', true, true);
+            expect(adapter._ensureObjectExists).to.have.been.calledWith('carConnected', 'value', 'string', true, false);
+            expect(adapter.subscribeStates).to.have.been.calledWith('AccessState');
+            expect(adapter.subscribeStates).to.have.been.calledWith('mode');
+            expect(adapter.subscribeStates).to.not.have.been.calledWith('carConnected');
         });
     });
 
@@ -996,6 +1063,18 @@ describe('Fronius Wattpilot Adapter - Comprehensive Tests', () => {
             // Invalid format
             adapter._handleSetGenericStateCommand({ val: 'invalid_format_without_semicolon' });
             expect(adapter.log.error).to.have.been.calledWithMatch('Invalid value for set_state');
+        });
+
+        it('should handle set_state invoked via onStateChange', () => {
+            adapter.onStateChange('fronius-wattpilot.0.set_state', { val: 'amp;12', ack: false });
+
+            expect(mockWs.send).to.have.been.calledOnce;
+            const message = JSON.parse(mockWs.send.firstCall.args[0]);
+            expect(message.type).to.equal('securedMsg');
+            const data = JSON.parse(message.data);
+            expect(data.type).to.equal('setValue');
+            expect(data.key).to.equal('amp');
+            expect(data.value).to.equal(12);
         });
 
         it('should handle generic unmapped state change using reverse map from STATE_DEFINITIONS', () => {
